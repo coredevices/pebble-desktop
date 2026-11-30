@@ -20,6 +20,8 @@ pub struct Reminder {
     pub title: String,
     pub due_at: Option<i64>, // epoch milliseconds
     pub kind: String,        // item metadata type
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
 }
 
 impl Reminder {
@@ -79,6 +81,7 @@ pub fn sanitize(input: Vec<Reminder>) -> Vec<Reminder> {
         .map(|r| Reminder {
             title: clean(&r.title, 200),
             kind: clean(&r.kind, 32),
+            place: r.place.as_deref().map(|p| clean(p, 64)),
             ..r
         })
         .collect()
@@ -451,6 +454,7 @@ mod tests {
             title: title.into(),
             due_at: due,
             kind: kind.into(),
+            place: None,
         }
     }
 
