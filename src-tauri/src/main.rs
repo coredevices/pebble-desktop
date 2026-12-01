@@ -321,6 +321,8 @@ fn main() {
                     .title("Pebble Reminders").inner_size(340.0, 120.0).resizable(false)
                     .decorations(false).transparent(true).shadow(true).always_on_top(true)
                     .skip_taskbar(true).visible(false).focused(false)
+                    // Shown without focus: without this the first click only makes the window key.
+                    .accept_first_mouse(true)
                     .visible_on_all_workspaces(true)
                     .on_navigation(move |url| {
                         if allowed(url) && url.path() == path { return true; }
