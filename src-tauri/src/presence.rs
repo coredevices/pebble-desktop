@@ -4,15 +4,15 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// No keyboard or mouse input for this long counts as away. Long enough to read
-/// a page or watch a video without the watch starting to buzz.
+/// No keyboard or mouse input for this long counts as away, unless an app is using the
+/// microphone (a call).
 const IDLE_SECS: f64 = 120.0;
 
 /// Set between the Mac saying it will sleep and it waking again.
 static ASLEEP: AtomicBool = AtomicBool::new(false);
 
 pub fn present() -> bool {
-    !ASLEEP.load(Ordering::Relaxed) && !mac::locked() && mac::idle_secs() < IDLE_SECS
+    !ASLEEP.load(Ordering::Relaxed) && !mac::locked() && (mac::idle_secs() < IDLE_SECS || mac::mic_in_use())
 }
 
 /// Tells the main window right away when the Mac sleeps or wakes, instead of at
@@ -55,6 +55,44 @@ mod mac {
         unsafe { CGEventSourceSecondsSinceLastEventType(0, u32::MAX) }
     }
 
+    #[repr(C)]
+    struct AudioAddress { selector: u32, scope: u32, element: u32 }
+    #[link(name = "CoreAudio", kind = "framework")]
+    extern "C" {
+        fn AudioObjectGetPropertyDataSize(id: u32, addr: *const AudioAddress, qual_size: u32, qual: Ref, size: *mut u32) -> i32;
+        fn AudioObjectGetPropertyData(id: u32, addr: *const AudioAddress, qual_size: u32, qual: Ref, size: *mut u32, data: *mut c_void) -> i32;
+    }
+
+    /// Some app is capturing audio input. Needs no permission.
+    pub fn mic_in_use() -> bool {
+        const GLOBAL: u32 = u32::from_be_bytes(*b"glob");
+        // kAudioObjectSystemObject / kAudioHardwarePropertyProcessObjectList / kAudioProcessPropertyIsRunningInput
+        let processes = AudioAddress { selector: u32::from_be_bytes(*b"prs#"), scope: GLOBAL, element: 0 };
+        let input = AudioAddress { selector: u32::from_be_bytes(*b"piri"), scope: GLOBAL, element: 0 };
+        unsafe {
+            let mut size = 0u32;
+            if AudioObjectGetPropertyDataSize(1, &processes, 0, std::ptr::null(), &mut size) != 0 {
+                return false;
+            }
+            let mut ids = vec![0u32; size as usize / 4];
+            if AudioObjectGetPropertyData(1, &processes, 0, std::ptr::null(), &mut size, ids.as_mut_ptr().cast()) != 0 {
+                return false;
+            }
+            ids.truncate(size as usize / 4);
+            ids.into_iter().any(|id| {
+                let (mut on, mut len) = (0u32, 4u32);
+                AudioObjectGetPropertyData(id, &input, 0, std::ptr::null(), &mut len, (&mut on as *mut u32).cast()) == 0 && on != 0
+            })
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    #[ignore = "prints this Mac's live microphone state; run by hand with --ignored --nocapture"]
+    fn mic_state() {
+        println!("mic_in_use = {}", mic_in_use());
+    }
+
     /// The lock screen is up (locked by hand, or by the screen saver / display sleep).
     pub fn locked() -> bool {
         unsafe {
@@ -89,5 +127,6 @@ mod mac {
 mod mac {
     pub fn idle_secs() -> f64 { 0.0 }
     pub fn locked() -> bool { false }
+    pub fn mic_in_use() -> bool { false }
     pub fn on_sleep(_: tauri::AppHandle) {}
 }
