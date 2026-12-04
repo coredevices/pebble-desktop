@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod activation;
 mod cloud;
+#[cfg(debug_assertions)]
+mod dev_server;
 mod presence;
 mod quick;
 mod sign_in;
@@ -241,26 +243,6 @@ if (navigator.userAgent.includes("Mac")) document.addEventListener("DOMContentLo
 });
 "#;
 
-/// Pebble Dev only: start the Index web app dev server from the checkout beside this
-/// one (~/dev/index-webapp) unless something already serves the port. Left running on quit.
-#[cfg(debug_assertions)]
-fn start_dev_server(log_dir: std::path::PathBuf) {
-    use std::net::ToSocketAddrs;
-    let up = ("localhost", 3017).to_socket_addrs().into_iter().flatten()
-        .any(|a| std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_millis(300)).is_ok());
-    if up { return; }
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../index-webapp");
-    let _ = std::fs::create_dir_all(&log_dir);
-    let Ok(out) = std::fs::File::create(log_dir.join("index-webapp.log")) else { return };
-    let Ok(err) = out.try_clone() else { return };
-    // A login shell, so npx is on PATH when launched from Finder or at login.
-    match std::process::Command::new("/bin/zsh").args(["-lc", "exec npx next dev -p 3017"])
-        .current_dir(&dir).stdout(out).stderr(err).spawn() {
-        Ok(_) => log(format!("Started dev server in {}", dir.display())),
-        Err(e) => log(format!("Couldn't start dev server in {}: {e}", dir.display())),
-    }
-}
-
 pub fn base_url() -> Url {
     let url = if cfg!(debug_assertions) { "http://localhost:3017" } else { "https://index.repebble.com" };
     Url::parse(url).expect("static URL")
@@ -318,8 +300,9 @@ fn main() {
                 "remote":{"urls":["http://localhost:3017"]},
                 "permissions":["allow-desktop-info","allow-mac-key-sync","allow-mac-key-reveal","allow-desktop-sign-in","allow-cancel-desktop-sign-in","allow-set-reminders","allow-open-item","allow-quit-app","allow-get-reminders","allow-reminder-action","allow-check-for-updates","allow-get-shortcuts","allow-set-shortcuts","allow-quick-submit","allow-hide-quick","allow-open-quick","allow-presence","allow-get-auto-update","allow-set-auto-update","core:window:allow-set-size","core:window:allow-start-dragging","core:window:allow-internal-toggle-maximize","clipboard-manager:allow-write-text"]
             }).to_string())?;
+            // Pebble Dev: a dev server that recovers reloads every window, since a 500 page counts as loaded.
             #[cfg(debug_assertions)]
-            start_dev_server(app.path().app_log_dir()?);
+            dev_server::supervise(app.path().app_log_dir()?, || LOADED.lock().unwrap().clear());
             let url = base_url().join("/signin")?.to_string();
             let navigation_app = app.handle().clone();
             let popup_app = app.handle().clone();
