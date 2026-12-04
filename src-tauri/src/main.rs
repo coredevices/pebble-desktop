@@ -15,6 +15,18 @@ use tauri_plugin_opener::OpenerExt;
 use tokio::sync::Mutex;
 use url::Url;
 
+/// Labels of windows whose page finished loading; a failed load (no network or dev
+/// server yet) never gets here.
+static LOADED: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn track_load(window: &tauri::Webview, event: tauri::webview::PageLoadEvent) {
+    let mut loaded = LOADED.lock().unwrap();
+    match event {
+        tauri::webview::PageLoadEvent::Started => loaded.remove(window.label()),
+        tauri::webview::PageLoadEvent::Finished => loaded.insert(window.label().to_string()),
+    };
+}
+
 struct Desktop {
     cloud: Cloud,
     activation: Mutex<Result<Activation, Error>>,
@@ -229,6 +241,26 @@ if (navigator.userAgent.includes("Mac")) document.addEventListener("DOMContentLo
 });
 "#;
 
+/// Pebble Dev only: start the Index web app dev server from the checkout beside this
+/// one (~/dev/index-webapp) unless something already serves the port. Left running on quit.
+#[cfg(debug_assertions)]
+fn start_dev_server(log_dir: std::path::PathBuf) {
+    use std::net::ToSocketAddrs;
+    let up = ("localhost", 3017).to_socket_addrs().into_iter().flatten()
+        .any(|a| std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_millis(300)).is_ok());
+    if up { return; }
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../index-webapp");
+    let _ = std::fs::create_dir_all(&log_dir);
+    let Ok(out) = std::fs::File::create(log_dir.join("index-webapp.log")) else { return };
+    let Ok(err) = out.try_clone() else { return };
+    // A login shell, so npx is on PATH when launched from Finder or at login.
+    match std::process::Command::new("/bin/zsh").args(["-lc", "exec npx next dev -p 3017"])
+        .current_dir(&dir).stdout(out).stderr(err).spawn() {
+        Ok(_) => log(format!("Started dev server in {}", dir.display())),
+        Err(e) => log(format!("Couldn't start dev server in {}: {e}", dir.display())),
+    }
+}
+
 pub fn base_url() -> Url {
     let url = if cfg!(debug_assertions) { "http://localhost:3017" } else { "https://index.repebble.com" };
     Url::parse(url).expect("static URL")
@@ -286,6 +318,8 @@ fn main() {
                 "remote":{"urls":["http://localhost:3017"]},
                 "permissions":["allow-desktop-info","allow-mac-key-sync","allow-mac-key-reveal","allow-desktop-sign-in","allow-cancel-desktop-sign-in","allow-set-reminders","allow-open-item","allow-quit-app","allow-get-reminders","allow-reminder-action","allow-check-for-updates","allow-get-shortcuts","allow-set-shortcuts","allow-quick-submit","allow-hide-quick","allow-open-quick","allow-presence","allow-get-auto-update","allow-set-auto-update","core:window:allow-set-size","core:window:allow-start-dragging","core:window:allow-internal-toggle-maximize","clipboard-manager:allow-write-text"]
             }).to_string())?;
+            #[cfg(debug_assertions)]
+            start_dev_server(app.path().app_log_dir()?);
             let url = base_url().join("/signin")?.to_string();
             let navigation_app = app.handle().clone();
             let popup_app = app.handle().clone();
@@ -295,13 +329,14 @@ fn main() {
             // background, with a draggable strip above the content.
             #[cfg(target_os = "macos")]
             let main = main.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
-            main
+            let main = main
                 .initialization_script(TITLE_BAR_SCRIPT)
                 // Mostly hidden, yet it is what keeps reminders live for the menu bar:
                 // don't let WebKit throttle or suspend it in the background.
                 .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
-                .on_page_load(|_, payload| {
+                .on_page_load(|window, payload| {
                     if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) { quick::main_loading(); }
+                    track_load(window.as_ref(), payload.event());
                 })
                 .on_navigation(move |url| {
                     if allowed(url) { return true; }
@@ -313,11 +348,12 @@ fn main() {
                     tauri::webview::NewWindowResponse::Deny
                 })
                 .build()?;
+            let mut pages = vec![(main, url.parse::<Url>()?)];
             // Menu bar popover and due-reminder alert; preloaded so they open instantly.
             // Each page sizes its window to fit its content.
             for (label, path) in [("tray", "/tray"), ("alert", "/tray/alert"), ("quick", "/tray/quick")] {
                 let nav_app = app.handle().clone();
-                WebviewWindowBuilder::new(app, label, WebviewUrl::External(base_url().join(path)?))
+                let window = WebviewWindowBuilder::new(app, label, WebviewUrl::External(base_url().join(path)?))
                     .title("Pebble Reminders").inner_size(340.0, 120.0).resizable(false)
                     .decorations(false).transparent(true).shadow(true).always_on_top(true)
                     .skip_taskbar(true).visible(false).focused(false)
@@ -331,8 +367,23 @@ fn main() {
                         else if matches!(url.scheme(), "https" | "http") { let _ = nav_app.opener().open_url(url.as_str(), None::<&str>); }
                         false
                     })
+                    .on_page_load(|window, payload| track_load(window.as_ref(), payload.event()))
                     .build()?;
+                pages.push((window, base_url().join(path)?));
             }
+            // A load that fails (launched at login before the network or dev server is up)
+            // never retries on its own and leaves a blank window, so a due alert shows
+            // nothing: load again until it works.
+            // ponytail: also restarts a load still pending after 10s; add a fail hook if that bites on slow networks.
+            std::thread::spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(10));
+                for (window, url) in &pages {
+                    if !LOADED.lock().unwrap().contains(window.label()) {
+                        log(format!("{} page not loaded, retrying", window.label()));
+                        let _ = window.navigate(url.clone());
+                    }
+                }
+            });
             tray::install(app.handle())?;
             presence::install(app.handle());
             quick::install(app.handle());
